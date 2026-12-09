@@ -3,6 +3,8 @@ import logging
 from django.apps import AppConfig
 from django.utils.translation import gettext_lazy as _
 
+from care_razorpay import abdm_compat
+
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "care_razorpay"
@@ -14,9 +16,7 @@ class CareRazorpayConfig(AppConfig):
 
     def ready(self):
         # Register the scan-and-pay provider only if the ABDM plug is installed.
-        try:
-            import care_razorpay.provider  # noqa: F401
-        except ImportError:
+        if abdm_compat.scan_pay_provider() is None:
             logger.info(
                 "care_abdm not installed; skipping Razorpay scan-and-pay provider registration"
             )

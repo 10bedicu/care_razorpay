@@ -32,9 +32,7 @@ class CareBillingContractTests(RazorpayTestBase):
             ]
         )
         self.organization = self.create_facility_organization(self.facility)
-        self.attach_role_facility_organization_user(
-            self.organization, self.staff, role
-        )
+        self.attach_role_facility_organization_user(self.organization, self.staff, role)
         self.client.force_authenticate(user=self.staff)
 
     def link_payload(self, link_id, amount):
@@ -53,8 +51,8 @@ class CareBillingContractTests(RazorpayTestBase):
         self, mock_client
     ):
         invoice = self.make_invoice("INV-CONTRACT")
-        self.record_payment(invoice, Decimal("30"))
-        outstanding = care_round(invoice.total_gross - Decimal("30"))
+        self.record_payment(invoice, Decimal(30))
+        outstanding = care_round(invoice.total_gross - Decimal(30))
         mock_client.payment_link.create.return_value = self.link_payload(
             "plink_contract", payments.amount_paise(outstanding)
         )
@@ -105,7 +103,7 @@ class CareBillingContractTests(RazorpayTestBase):
         )
 
         with self.captureOnCommitCallbacks(execute=True):
-            payments._settle(
+            payments._settle(  # noqa: SLF001
                 payment,
                 "pay_settle",
                 payment.amount,
@@ -121,7 +119,7 @@ class CareBillingContractTests(RazorpayTestBase):
         self.assertEqual(self.account.total_billable_charge_items, Decimal(25))
 
         with RazorpayPaymentLock(payment), self.assertRaises(ObjectLocked):
-            payments._settle(
+            payments._settle(  # noqa: SLF001
                 payment, "pay_again", payment.amount, datetime.now(UTC), final=True
             )
 
@@ -136,7 +134,9 @@ class CareBillingContractTests(RazorpayTestBase):
 
         self.client.force_authenticate(user=self.staff)
         opened = self.client.get(f"{ACCOUNT_URL}{self.facility.external_id}/")
-        self.assertEqual(opened.status_code, 200, getattr(opened, "data", opened.content))
+        self.assertEqual(
+            opened.status_code, 200, getattr(opened, "data", opened.content)
+        )
 
         stranger = self.create_user()
         self.client.force_authenticate(user=stranger)

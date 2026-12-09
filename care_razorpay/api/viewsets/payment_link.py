@@ -1,3 +1,6 @@
+import logging
+
+from django.db import transaction
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.decorators import action
@@ -9,15 +12,19 @@ from rest_framework.viewsets import GenericViewSet
 from care.emr.api.viewsets.base import emr_exception_handler
 from care.emr.locks.billing import InvoiceLock
 from care.emr.models.invoice import Invoice
-from care_razorpay import payments
+from care.utils.lock import ObjectLocked
+from care_razorpay import abdm_compat, payments
 from care_razorpay.api.collection import READ_PERMISSION, authorize, collectible_invoice
 from care_razorpay.api.serializers.payment_link import (
     CreatePaymentLinkRequest,
     PaymentLink,
     PaymentRecord,
 )
+from care_razorpay.locks import CREATE_NS, advisory_xact_lock
 from care_razorpay.models import RazorpayPayment
 from care_razorpay.utils.razorpay import razorpay_client
+
+logger = logging.getLogger(__name__)
 
 
 def _serialize(payment_link: dict) -> dict:
@@ -137,8 +144,14 @@ class PaymentLinkViewSet(GenericViewSet):
     def create(self, request):
         data = CreatePaymentLinkRequest.model_validate(request.data)
         invoice = collectible_invoice(request.user, data.invoice_id)
+        blocked = abdm_compat.scan_pay_blocked_message(invoice)
+        if blocked:
+            raise ValidationError(blocked)
 
-        with InvoiceLock(invoice):
+        with InvoiceLock(invoice), transaction.atomic():
+            # The cache lock goes when this block exits, which is before an atomic
+            # request commits; this one keeps a second creator out until then.
+            advisory_xact_lock(CREATE_NS, invoice.pk)
             outstanding = payments.invoice_outstanding(invoice)
             if outstanding <= 0:
                 raise ValidationError("Invoice has no outstanding balance")
@@ -174,6 +187,15 @@ class PaymentLinkViewSet(GenericViewSet):
                 )
             # retire the stale link only once its replacement exists
             if existing:
-                payments.supersede(existing)
+                try:
+                    payments.supersede(existing)
+                except ObjectLocked:
+                    # The replacement is already with the patient, so its row must
+                    # survive. If the old link is paid it settles and is flagged.
+                    logger.warning(
+                        "Razorpay link %s is being settled; left open beside %s",
+                        existing.payment_link_id,
+                        payment_link["id"],
+                    )
 
         return Response(_serialize(payment_link), status=status.HTTP_201_CREATED)
