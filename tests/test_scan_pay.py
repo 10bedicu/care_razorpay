@@ -5,6 +5,7 @@ from unittest.mock import patch
 from abdm.models import AbhaNumber, HealthFacility, PaymentOrder
 from abdm.models.payment_order import PaymentOrderStatus
 from abdm.service.helper import uuid
+from abdm.service.v3.scan_pay import abdm_acknowledgement_status
 from abdm.utils import user as abdm_user
 from care_razorpay.api.serializers.payment_link import CreatePaymentLinkRequest
 from care_razorpay.locks import RazorpayPaymentLock
@@ -72,7 +73,6 @@ class RazorpayTestBase(CareAPITestBase):
         self.abha_number = baker.make(
             AbhaNumber,
             patient=self.patient,
-            health_id="testpatient@sbx",
             abha_number="91123456789012",
         )
         self.account = baker.make(
@@ -81,6 +81,14 @@ class RazorpayTestBase(CareAPITestBase):
         self.razorpay_account = baker.make(
             RazorpayAccount, facility=self.facility, account_id="acc_test"
         )
+        # celery is eager under test; left alone these would call the gateway
+        self.queue_transfer = self.patch_task("create_qr_transfer")
+        self.queue_close = self.patch_task("close_stale_qr")
+
+    def patch_task(self, name):
+        patcher = patch(f"care_razorpay.tasks.{name}.delay")
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
     def make_invoice(self, number="INV-RZP"):
         return baker.make(
@@ -166,7 +174,10 @@ class TestRazorpayProvider(RazorpayTestBase):
         expected = _epoch(
             care_now()
             + timedelta(
-                seconds=razorpay_provider.abdm_settings.ABDM_SCAN_AND_PAY_ORDER_MAX_AGE
+                seconds=max(
+                    razorpay_provider.abdm_settings.ABDM_SCAN_AND_PAY_ORDER_MAX_AGE,
+                    payments.MIN_EXPIRY_SECONDS,
+                )
             )
         )
         self.assertAlmostEqual(payload["expire_by"], expected, delta=5)
@@ -296,7 +307,10 @@ class TestRazorpayProvider(RazorpayTestBase):
             PaymentReconciliation.objects.filter(target_invoice=order.invoice).exists()
         )
         payload = mock_task.call_args.args[0]
-        self.assertEqual(payload["acknowledgement"]["status"], "EXPIRED")
+        self.assertEqual(
+            payload["acknowledgement"]["status"],
+            abdm_acknowledgement_status(PaymentOrderStatus.EXPIRED),
+        )
 
     @patch("care_razorpay.payments.razorpay_client")
     def test_reconcile_fails_order_past_expire_by(self, mock_client):
@@ -406,7 +420,7 @@ class TestRazorpayStandalonePayment(RazorpayTestBase):
         self.assertEqual(payments.amount_paise(Decimal("0.29")), 29)
         self.assertEqual(payments.amount_paise(Decimal("1234.565")), 123457)
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_event_reconciles_standalone_payment(self, mock_rebalance):
         invoice = self.make_invoice("INV-STANDALONE")
         payment = RazorpayPayment.objects.create(
@@ -431,7 +445,7 @@ class TestRazorpayStandalonePayment(RazorpayTestBase):
         self.assertEqual(reconciliation.amount, Decimal(100))
         mock_rebalance.assert_called_once_with(self.account.id)
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_rebalance_waits_for_commit(self, mock_rebalance):
         self.make_payment("plink_commit", "INV-COMMIT")
 
@@ -495,7 +509,7 @@ class TestRazorpayStandalonePayment(RazorpayTestBase):
             ).exists()
         )
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_partial_event_keeps_payment_open(self, mock_rebalance):
         invoice = self.make_invoice("INV-PARTIAL")
         payment = RazorpayPayment.objects.create(
@@ -527,7 +541,7 @@ class TestRazorpayStandalonePayment(RazorpayTestBase):
             )
         )
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_paid_event_settles_locally_expired_payment(self, mock_rebalance):
         payment = self.make_payment(
             "plink_late", "INV-LATE", status=RazorpayPayment.Status.EXPIRED
@@ -604,7 +618,7 @@ class TestRazorpayStandalonePayment(RazorpayTestBase):
         self.assertEqual(live.status, RazorpayPayment.Status.SUPERSEDED)
         self.assertIsNone(payments.pending_payment(invoice))
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     @patch("care_razorpay.payments.razorpay_client")
     def test_poll_reconciles_paid_pending_payment(self, mock_client, mock_rebalance):
         mock_client.payment_link.fetch.return_value = {
@@ -868,7 +882,7 @@ class TestCreatePaymentLinkRequest(RazorpayTestBase):
 
 class TestRazorpayWebhookDispatch(RazorpayTestBase):
     @patch("abdm.tasks.scan_pay.scan_pay_notify.delay")
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_standalone_payment_is_handled_before_abdm(self, mock_rebalance, mock_task):
         invoice = self.make_invoice("INV-DISPATCH")
         payment = RazorpayPayment.objects.create(
@@ -930,7 +944,10 @@ class TestRazorpayWebhookDispatch(RazorpayTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, PaymentOrderStatus.EXPIRED)
         payload = mock_task.call_args.args[0]
-        self.assertEqual(payload["acknowledgement"]["status"], "EXPIRED")
+        self.assertEqual(
+            payload["acknowledgement"]["status"],
+            abdm_acknowledgement_status(PaymentOrderStatus.EXPIRED),
+        )
 
     @patch("abdm.tasks.scan_pay.scan_pay_notify.delay")
     def test_unknown_link_falls_through_to_abdm(self, mock_task):
@@ -959,7 +976,7 @@ class TestRazorpayWebhookDispatch(RazorpayTestBase):
         self.assertIn("Scan and pay", reconciliations.get().note)
         mock_task.assert_called_once()
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_legacy_notes_reconcile_when_link_is_unknown(self, mock_rebalance):
         invoice = self.make_invoice("INV-LEGACY")
 
@@ -985,7 +1002,7 @@ class TestRazorpayWebhookDispatch(RazorpayTestBase):
         response = dispatch_payment_link_event({"event": "payment_link.paid"})
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    @patch("care_razorpay.payments.rebalance_account_task.delay")
+    @patch("care_razorpay.reconciliation.rebalance_account_task.delay")
     def test_qr_code_credit_is_recorded_once(self, mock_rebalance):
         invoice = self.make_invoice("INV-QR")
         event = {

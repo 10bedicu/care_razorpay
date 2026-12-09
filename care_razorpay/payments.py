@@ -1,27 +1,23 @@
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from functools import partial
 
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Q, Sum
 from django.utils.dateparse import parse_datetime
 
 from care.emr.models.payment_reconciliation import PaymentReconciliation
-from care.emr.resources.account.sync_items import rebalance_account_task
-from care.emr.resources.payment_reconciliation.spec import (
-    PaymentReconciliationIssuerTypeOptions,
-    PaymentReconciliationKindOptions,
-    PaymentReconciliationOutcomeOptions,
-    PaymentReconciliationPaymentMethodOptions,
-    PaymentReconciliationStatusOptions,
-    PaymentReconciliationTypeOptions,
-)
 from care.utils.lock import ObjectLocked
 from care.utils.rounding.rounding import care_round
 from care.utils.time_util import care_now
-from care_razorpay.locks import RazorpayPaymentLock, RazorpayQRCodeLock
-from care_razorpay.models import RazorpayPayment, RazorpayQRCode
+from care_razorpay.locks import RazorpayPaymentLock, RazorpayQRCodeLock, lock_row
+from care_razorpay.models import (
+    RazorpayCapturedPayment,
+    RazorpayPayment,
+    RazorpayQRCode,
+)
+from care_razorpay.reconciliation import Recorded, invoice_outstanding, record_payment
 from care_razorpay.settings import plugin_settings as settings
 from care_razorpay.utils.razorpay import razorpay_client
 
@@ -32,6 +28,9 @@ OPEN_STATUSES = {
     RazorpayPayment.Status.PARTIALLY_PAID,
 }
 MIN_EXPIRY_SECONDS = 15 * 60
+
+PAYMENT_LINK_NOTE = "Payment made via Razorpay's payment link."
+QR_CODE_NOTE = "Payment made via Razorpay's QR code."
 
 
 class RazorpayError(Exception):
@@ -77,21 +76,6 @@ def amount_paise(amount) -> int:
 
 def paise_to_rupees(paise) -> Decimal:
     return Decimal(str(paise)) / Decimal(100)
-
-
-def invoice_outstanding(invoice) -> Decimal:
-    """Invoice total less settled payments, plus credit notes (as the account does)."""
-    totals = PaymentReconciliation.objects.filter(
-        target_invoice=invoice,
-        status=PaymentReconciliationStatusOptions.active.value,
-        outcome=PaymentReconciliationOutcomeOptions.complete.value,
-    ).aggregate(
-        paid=Sum("amount", filter=Q(is_credit_note=False)),
-        credited=Sum("amount", filter=Q(is_credit_note=True)),
-    )
-    paid = totals["paid"] or Decimal(0)
-    credited = totals["credited"] or Decimal(0)
-    return care_round(Decimal(invoice.total_gross) - paid + credited)
 
 
 def invoice_notes(invoice) -> dict:
@@ -223,8 +207,16 @@ def _payment_items(raw) -> list:
     return []
 
 
-def captured_payments(link: dict) -> list[dict]:
-    """Return captured payments for a payment-link payload, oldest first."""
+def _is_captured(item) -> bool:
+    # webhook payment entities carry no status; payments listed by the API do
+    return isinstance(item, dict) and item.get("status") in (None, "captured")
+
+
+def captured_payments(link: dict) -> list[dict] | None:
+    """Return captured payments for a payment-link payload, oldest first.
+
+    None when the payload lists none and the gateway could not be asked for them.
+    """
     items = _payment_items(link.get("payments"))
     if not items and link.get("order_id"):
         try:
@@ -233,15 +225,13 @@ def captured_payments(link: dict) -> list[dict]:
             logger.exception(
                 "Failed to fetch Razorpay payments for order %s", link.get("order_id")
             )
-            result = None
+            return None
         if isinstance(result, dict):
             items = _payment_items(result.get("items"))
 
     captured = []
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        if item.get("status") not in (None, "captured"):
+        if not _is_captured(item):
             continue
         payment_id = item.get("id") or item.get("payment_id")
         if not payment_id or item.get("amount") is None:
@@ -251,47 +241,49 @@ def captured_payments(link: dict) -> list[dict]:
 
 
 def payment_reference(link: dict, fallback: str = "") -> str:
-    captured = captured_payments(link)
+    captured = captured_payments(link) or []
     if captured:
         return captured[-1]["id"]
     return fallback or link.get("id") or ""
 
 
-def _record_reconciliation(payment: RazorpayPayment, reference, amount, paid_at=None):
-    if (
-        reference
-        and PaymentReconciliation.objects.filter(
-            target_invoice=payment.invoice,
-            reference_number=reference,
-        ).exists()
-    ):
-        return
-    invoice = payment.invoice
-    note = "Payment made via Razorpay's payment link."
-    if payment.needs_review:
-        note += f" Needs review: {payment.review_reason}"
-    PaymentReconciliation.objects.create(
-        target_invoice=invoice,
-        facility=invoice.facility,
-        account=invoice.account,
-        reconciliation_type=PaymentReconciliationTypeOptions.payment.value,
-        status=PaymentReconciliationStatusOptions.active.value,
-        kind=PaymentReconciliationKindOptions.online.value,
-        issuer_type=PaymentReconciliationIssuerTypeOptions.patient.value,
-        outcome=PaymentReconciliationOutcomeOptions.complete.value,
-        method=PaymentReconciliationPaymentMethodOptions.debc.value,
-        payment_datetime=paid_at or care_now(),
+def _review_reasons(row) -> tuple[str, ...]:
+    """Why a link or QR row is flagged for review; empty when it is not."""
+    if not row.needs_review:
+        return ()
+    return tuple(reason for reason in row.review_reason.splitlines() if reason)
+
+
+def _flag(row, reasons) -> None:
+    """Flag a link or QR row with the reasons it does not carry yet."""
+    known = set(row.review_reason.splitlines())
+    for reason in reasons:
+        if reason not in known:
+            row.flag_for_review(reason)
+            known.add(reason)
+
+
+def _record_reconciliation(
+    payment: RazorpayPayment, reference, amount, paid_at=None, *, reasons=None
+) -> Recorded | None:
+    """Credit one payment made on a link; the caller holds the row lock and saves.
+
+    ``reasons`` are what the row needed review for before this settlement, so
+    that several payments settled together do not inherit each other's reasons.
+    """
+    recorded = record_payment(
+        payment.invoice,
+        reference=reference,
         amount=amount,
-        tendered_amount=amount,
-        returned_amount=0,
-        is_credit_note=False,
-        authorization="",
-        disposition="",
-        note=note,
-        reference_number=reference or "",
+        channel=RazorpayCapturedPayment.Channel.PAYMENT_LINK,
+        note=PAYMENT_LINK_NOTE,
+        paid_at=paid_at,
+        review_reasons=_review_reasons(payment) if reasons is None else reasons,
+        payment=payment,
     )
-    account_id = invoice.account_id
-    transaction.on_commit(lambda: rebalance_account_task.delay(account_id))
+    if recorded:
+        _flag(payment, recorded.review_reasons)
+    return recorded
 
 
 def paid_at(payment: dict | None):
@@ -313,34 +305,31 @@ def already_reconciled(invoice, references) -> bool:
     ).exists()
 
 
-def record_invoice_payment(invoice, payment: dict, note: str) -> None:
-    """Record one captured Razorpay payment (webhook or API shape) against an invoice."""
-    amount = paise_to_rupees(payment.get("amount") or 0)
-    PaymentReconciliation.objects.create(
-        target_invoice=invoice,
-        facility=invoice.facility,
-        account=invoice.account,
-        reconciliation_type=PaymentReconciliationTypeOptions.payment.value,
-        status=PaymentReconciliationStatusOptions.active.value,
-        kind=PaymentReconciliationKindOptions.online.value,
-        issuer_type=PaymentReconciliationIssuerTypeOptions.patient.value,
-        outcome=PaymentReconciliationOutcomeOptions.complete.value,
-        method=PaymentReconciliationPaymentMethodOptions.debc.value,
-        payment_datetime=paid_at(payment) or care_now(),
-        amount=amount,
-        tendered_amount=amount,
-        returned_amount=0,
-        is_credit_note=False,
-        authorization="",
-        disposition="",
+def record_invoice_payment(
+    invoice,
+    payment: dict,
+    note: str,
+    *,
+    channel: str,
+    qr_code: RazorpayQRCode | None = None,
+    transfer: bool = False,
+    aliases=(),
+) -> Recorded | None:
+    """Credit one captured Razorpay payment (webhook or API shape) to an invoice.
+
+    Needs an open transaction; returns None when it was credited before.
+    """
+    return record_payment(
+        invoice,
+        reference=payment.get("id"),
+        amount=paise_to_rupees(payment.get("amount") or 0),
+        channel=channel,
         note=note,
-        reference_number=payment.get("id"),
+        paid_at=paid_at(payment),
+        qr_code=qr_code,
+        transfer=transfer,
+        aliases=aliases,
     )
-    account_id = invoice.account_id
-    transaction.on_commit(lambda: rebalance_account_task.delay(account_id))
-
-
-QR_CODE_NOTE = "Payment made via Razorpay's QR code."
 
 
 def _epoch_to_datetime(value) -> datetime | None:
@@ -381,25 +370,60 @@ def qr_record_fields(qr: dict) -> dict:
     return fields
 
 
-def credit_qr_payments(record: RazorpayQRCode, qr: dict, items) -> int:
-    """Record captured QR payments the webhook has not delivered yet; returns how many."""
+def _queue_transfer(captured: RazorpayCapturedPayment) -> None:
+    """Send the payment on to the facility's account once its record is committed.
+
+    Not before: a transfer is money moving, and it must not be made for a
+    record that a rollback then removes.
+    """
+    if captured.transfer_status != RazorpayCapturedPayment.TransferStatus.PENDING:
+        return
+    from care_razorpay import tasks  # tasks imports this module
+
+    transaction.on_commit(partial(tasks.create_qr_transfer.delay, captured.pk))
+
+
+def credit_qr_payments(invoice, record: RazorpayQRCode | None, qr: dict, items) -> int:
+    """Record the QR code's captured payments not credited yet; returns how many.
+
+    Serves the manual check and the webhook, so both take the same row lock.
+    ``record`` is None for a QR code CARE has no row for; its payments are
+    credited to ``invoice`` all the same.
+    """
     recorded = 0
-    with RazorpayQRCodeLock(record.qr_id), transaction.atomic():
-        record = RazorpayQRCode.objects.select_related(
-            "invoice__account", "invoice__facility"
-        ).get(pk=record.pk)
+    qr_id = record.qr_id if record else qr.get("id") or "unknown"
+    with RazorpayQRCodeLock(qr_id), transaction.atomic():
+        if record:
+            record = lock_row(
+                RazorpayQRCode.objects.select_related(
+                    "invoice__account", "invoice__facility"
+                ),
+                record.pk,
+            )
+            invoice = record.invoice
         for item in _payment_items(items):
-            if not isinstance(item, dict) or item.get("status") != "captured":
+            if not _is_captured(item):
                 continue
             if not item.get("id") or item.get("amount") is None:
                 continue
-            if already_reconciled(record.invoice, [item["id"]]):
+            credited = record_invoice_payment(
+                invoice,
+                item,
+                QR_CODE_NOTE,
+                channel=RazorpayCapturedPayment.Channel.QR_CODE,
+                qr_code=record,
+                transfer=True,
+            )
+            if not credited:
                 continue
-            record_invoice_payment(record.invoice, item, QR_CODE_NOTE)
             recorded += 1
-        for field, value in qr_record_fields(qr).items():
-            setattr(record, field, value)
-        record.save()
+            _queue_transfer(credited.captured)
+            if record:
+                _flag(record, credited.review_reasons)
+        if record:
+            for field, value in qr_record_fields(qr).items():
+                setattr(record, field, value)
+            record.save()
     return recorded
 
 
@@ -420,14 +444,35 @@ def check_qr_code(record: RazorpayQRCode) -> bool:
     fetched = fetch_gateway_qr(record)
     if fetched is None:
         return False
-    credit_qr_payments(record, *fetched)
+    credit_qr_payments(record.invoice, record, *fetched)
     return True
 
 
+def retire_qr_code(record: RazorpayQRCode) -> bool:
+    """Close a replaced QR code at the gateway; returns whether it is closed now.
+
+    Whatever was paid on it in the meantime is credited, and flagged when the
+    invoice did not need it.
+    """
+    try:
+        razorpay_client.qrcode.close(record.qr_id)
+    except Exception:
+        # also how Razorpay answers for a QR code it has already closed; what it
+        # reports next settles which
+        logger.warning("Razorpay did not close QR code %s", record.qr_id, exc_info=True)
+    fetched = fetch_gateway_qr(record)
+    if fetched is None:
+        return False
+    credit_qr_payments(record.invoice, record, *fetched)
+    return fetched[0].get("status") == RazorpayQRCode.Status.CLOSED
+
+
 def _fresh(payment: RazorpayPayment) -> RazorpayPayment:
-    return RazorpayPayment.objects.select_related(
-        "invoice__account", "invoice__facility"
-    ).get(pk=payment.pk)
+    """The committed row, locked until the surrounding transaction ends."""
+    return lock_row(
+        RazorpayPayment.objects.select_related("invoice__account", "invoice__facility"),
+        payment.pk,
+    )
 
 
 def _mark(payment: RazorpayPayment, status: str, review: str = "") -> bool:
@@ -485,8 +530,9 @@ def _finish_settlement(payment: RazorpayPayment, reference, *, final: bool) -> N
 def _settle(payment: RazorpayPayment, reference, amount, paid_at, *, final: bool):
     """Record one confirmed payment against the link, exactly once.
 
-    Runs under the payment lock with a fresh copy of the row so concurrent
-    webhook/polling workers cannot both credit the invoice.
+    Runs under the payment's row lock with a fresh copy of the row, so
+    concurrent webhook/polling workers cannot both credit the invoice even
+    when the first has not committed yet.
     """
     with RazorpayPaymentLock(payment), transaction.atomic():
         payment = _prepare_settlement(payment)
@@ -529,10 +575,6 @@ def reconcile_event(payment_link: dict, payment: dict | None, event: str) -> boo
 
 def apply_gateway_status(payment: RazorpayPayment, link: dict) -> None:
     expires_at = link_expires_at(link)
-    if expires_at and payment.expires_at != expires_at:
-        payment.expires_at = expires_at
-        payment.save(update_fields=["expires_at", "modified_date"])
-
     status = (link.get("status") or "").lower()
     if status in ("paid", "partially_paid"):
         _settle_from_link(payment, link, final=status == "paid")
@@ -547,17 +589,31 @@ def apply_gateway_status(payment: RazorpayPayment, link: dict) -> None:
             link.get("status"),
         )
 
+    # Last, because in an atomic request this row lock is kept until the request
+    # commits and settling may still have to ask the gateway. Locked, because a
+    # plain UPDATE would wait behind another settlement instead of failing fast.
+    if expires_at and payment.expires_at != expires_at:
+        with RazorpayPaymentLock(payment), transaction.atomic():
+            lock_row(RazorpayPayment.objects, payment.pk)
+            payment.expires_at = expires_at
+            payment.save(update_fields=["expires_at", "modified_date"])
+
 
 def _settle_from_link(payment: RazorpayPayment, link: dict, *, final: bool) -> None:
+    # may ask the gateway for the order's payments, so before any lock is taken
+    captured = captured_payments(link)
     with RazorpayPaymentLock(payment), transaction.atomic():
         payment = _prepare_settlement(payment)
         if payment is None:
             return
-        captured = captured_payments(link)
         if captured:
+            reasons = _review_reasons(payment)
             for item in captured:
                 _record_reconciliation(
-                    payment, item["id"], paise_to_rupees(item["amount"])
+                    payment,
+                    item["id"],
+                    paise_to_rupees(item["amount"]),
+                    reasons=reasons,
                 )
             reference = captured[-1]["id"]
         elif final and not payment.reference:
@@ -565,6 +621,10 @@ def _settle_from_link(payment: RazorpayPayment, link: dict, *, final: bool) -> N
             amount = paise_to_rupees(amount_paid) if amount_paid else payment.amount
             reference = payment.payment_link_id
             _record_reconciliation(payment, reference, amount)
+        elif final and captured is None:
+            # Earlier payments are recorded but the gateway could not list the
+            # rest. Stay open so the next poll or webhook records the remainder.
+            return
         elif final:
             # A webhook already recorded at least one payment id. The gateway says
             # the link is fully paid, so close it without adding a second lump sum.
@@ -630,11 +690,14 @@ def poll_pending_payments() -> None:
     A payment is only expired after the gateway answered a query past the
     deadline (plus grace), so an unreachable gateway cannot make us drop a
     payment that actually succeeded. Rows being settled by another worker are
-    skipped this cycle.
+    skipped this cycle, and a row that fails is left alone for the backoff
+    period without stopping the rest.
     """
     now = care_now()
-    pending = RazorpayPayment.objects.filter(status__in=OPEN_STATUSES).select_related(
-        "invoice__account", "invoice__facility"
+    pending = (
+        RazorpayPayment.objects.filter(status__in=OPEN_STATUSES)
+        .select_related("invoice__account", "invoice__facility")
+        .order_by("created_date")
     )
     for payment in pending:
         try:
@@ -643,4 +706,14 @@ def poll_pending_payments() -> None:
             logger.info(
                 "Razorpay link %s is being settled elsewhere; skipping",
                 payment.payment_link_id,
+            )
+        except Exception:
+            # one row that cannot be settled must not stop the rows behind it
+            logger.exception(
+                "Failed to poll Razorpay link %s; backing off", payment.payment_link_id
+            )
+            cache.set(
+                backoff_key(payment),
+                1,
+                timeout=settings.RAZORPAY_UNREACHABLE_BACKOFF,
             )

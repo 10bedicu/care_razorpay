@@ -27,7 +27,7 @@ class PluginSettings:  # pragma: no cover
 
     def __init__(
         self,
-        plugin_name: str = None,
+        plugin_name: str | None = None,
         defaults: dict | None = None,
         import_strings: set | None = None,
         required_settings: set | None = None,
@@ -43,7 +43,8 @@ class PluginSettings:  # pragma: no cover
 
     def __getattr__(self, attr) -> Any:
         if attr not in self.defaults:
-            raise AttributeError("Invalid setting: '%s'" % attr)
+            msg = f"Invalid setting: '{attr}'"
+            raise AttributeError(msg)
 
         # Try to find the setting from user settings, then from environment variables
         val = self.defaults[attr]
@@ -81,10 +82,11 @@ class PluginSettings:  # pragma: no cover
         """
         for setting in self.required_settings:
             if not getattr(self, setting):
-                raise ImproperlyConfigured(
+                msg = (
                     f'The "{setting}" setting is required. '
                     f'Please set the "{setting}" in the environment or the {PLUGIN_NAME} plugin config.'
                 )
+                raise ImproperlyConfigured(msg)
 
     def reload(self) -> None:
         """
@@ -118,6 +120,39 @@ DEFAULTS = {
     "RAZORPAY_UNREACHABLE_BACKOFF": 120,
     "RAZORPAY_WEBHOOK_REPLAY_INTERVAL": 60,
     "RAZORPAY_WEBHOOK_MAX_ATTEMPTS": 5,
+    # seconds Razorpay may take to answer one API call, after a 3 second connect
+    "RAZORPAY_REQUEST_TIMEOUT": 8,
+    # send captured QR payments on to the facility's Route account
+    "RAZORPAY_QR_TRANSFER_ENABLED": False,
+    # failed tries after which a transfer is left for a person to look at
+    "RAZORPAY_QR_TRANSFER_MAX_ATTEMPTS": 5,
+    # seconds between sweeps for transfers that have not gone through
+    "RAZORPAY_QR_TRANSFER_RETRY_INTERVAL": 300,
+    # never transfer a payment captured longer ago than this many seconds
+    "RAZORPAY_QR_TRANSFER_MAX_AGE": 86400,
+    # POS Bridge (Ezetap p2padapter); POS is off while the base URL or the
+    # credentials are empty. A facility's own credentials replace these three.
+    "RAZORPAY_POS_BASE_URL": "",
+    "RAZORPAY_POS_USERNAME": "",
+    "RAZORPAY_POS_APP_KEY": "",
+    "RAZORPAY_POS_ORG_CODE": "",
+    "RAZORPAY_POS_CANCEL_PATH": "/api/3.0/p2padapter/cancel",
+    # seconds the vendor may take to answer a push, a cancel or a poller status
+    # call, after a 3 second connect
+    "RAZORPAY_POS_REQUEST_TIMEOUT": 8,
+    "RAZORPAY_POS_POLLING_ENABLED": True,
+    "RAZORPAY_POS_POLL_INTERVAL": 10,
+    # at most one status call per payment this often, however many ask
+    "RAZORPAY_POS_STATUS_MIN_INTERVAL": 5,
+    # a payment still waiting this long after the push is cancelled
+    "RAZORPAY_POS_PAYMENT_TIMEOUT": 150,
+    # the vendor may not know a request this soon after accepting it
+    "RAZORPAY_POS_NOT_FOUND_GRACE": 30,
+    # the terminal and invoice are freed (for review) this long after the push
+    "RAZORPAY_POS_HOLD_HARD_CAP": 600,
+    # how long a closed payment is still asked about, for a late success
+    "RAZORPAY_POS_WATCH_GRACE": 900,
+    "RAZORPAY_POS_WATCH_HARD_CAP": 86400,
 }
 
 plugin_settings = PluginSettings(

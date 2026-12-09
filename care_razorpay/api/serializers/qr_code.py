@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 
@@ -18,17 +18,26 @@ class CreateQRCodeRequest(BaseModel):
 
     @field_validator("closes_at")
     @classmethod
-    def validate_expires_at(cls, value):
+    def validate_closes_at(cls, value):
         if value:
-            now = datetime.now(UTC)
-            if value <= now:
-                raise ValueError("Closing date must be in the future")
+            if value.tzinfo is None:
+                raise ValueError("Closing date must include a timezone")
+            if value < datetime.now(UTC) + timedelta(minutes=2):
+                raise ValueError(
+                    "Closing date must be at least 2 minutes in the future"
+                )
         return value
 
     @model_validator(mode="after")
     def validate_is_amount_fixed(self):
         if self.usage == QRCodeUsage.SINGLE_USE and not self.is_amount_fixed:
             raise ValueError("Amount should be fixed when usage is single use")
+        return self
+
+    @model_validator(mode="after")
+    def validate_closes_at_usage(self):
+        if self.usage == QRCodeUsage.MULTIPLE_USE and self.closes_at:
+            raise ValueError("Closing date is only allowed for single use QR codes")
         return self
 
 
@@ -42,7 +51,8 @@ class QRCode(BaseModel):
     image_url: str
     close_by: datetime | None = None
     created_at: datetime
-    payment_amount: float
+    # absent when the QR code accepts any amount
+    payment_amount: float | None = None
     payments_amount_received: float
     payments_count_received: int
     status: QRCodeStatus
@@ -66,7 +76,7 @@ class QRCode(BaseModel):
     @field_validator("payment_amount", "payments_amount_received")
     @classmethod
     def convert_amount_to_float(cls, value):
-        return value / 100
+        return None if value is None else value / 100
 
 
 class QRCodeRecord(BaseModel):
@@ -82,6 +92,8 @@ class QRCodeRecord(BaseModel):
     status: str
     amount_received: Decimal
     payments_count: int
+    needs_review: bool = False
+    review_reason: str = ""
     created_date: datetime
     modified_date: datetime
 
@@ -98,6 +110,8 @@ class QRCodeRecord(BaseModel):
             status=record.status,
             amount_received=record.amount_received,
             payments_count=record.payments_count,
+            needs_review=record.needs_review,
+            review_reason=record.review_reason,
             created_date=record.created_date,
             modified_date=record.modified_date,
         )

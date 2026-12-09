@@ -6,9 +6,12 @@ from rest_framework import status
 from rest_framework.response import Response
 
 from care.emr.models.invoice import Invoice
-from care_razorpay import payments
-from care_razorpay.locks import RazorpayQRCodeLock
-from care_razorpay.models import RazorpayQRCode, RazorpayWebhookEvent
+from care_razorpay import abdm_compat, payments
+from care_razorpay.models import (
+    RazorpayCapturedPayment,
+    RazorpayQRCode,
+    RazorpayWebhookEvent,
+)
 from care_razorpay.settings import plugin_settings as settings
 
 logger = logging.getLogger(__name__)
@@ -19,12 +22,18 @@ EVENT_ID_HEADER = "X-Razorpay-Event-Id"
 
 def _reconcile_via_abdm(payment_link: dict, payment: dict | None, event: str) -> bool:
     # Optional: only wired when the ABDM plug is installed.
-    try:
-        from care_razorpay.provider import reconcile_abdm_event
-    except ImportError:
+    provider = abdm_compat.scan_pay_provider()
+    if provider is None:
         logger.info("care_abdm not installed; ignoring unknown Razorpay order")
         return False
-    return reconcile_abdm_event(payment_link, payment, event)
+    return provider.reconcile_abdm_event(payment_link, payment, event)
+
+
+def _payment_id_missing() -> Response:
+    return Response(
+        {"detail": "Payment id missing"},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 def _reconcile_from_invoice_notes(payment: dict, payment_link: dict) -> Response:
@@ -37,15 +46,18 @@ def _reconcile_from_invoice_notes(payment: dict, payment_link: dict) -> Response
             {"detail": "Invoice not found"},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    if not payment.get("id"):
+        return _payment_id_missing()
 
-    if payments.already_reconciled(
-        invoice, [payment.get("id"), payment_link.get("id")]
-    ):
-        return Response(status=status.HTTP_200_OK)
-
-    payments.record_invoice_payment(
-        invoice, payment, "Payment made via Razorpay's payment link."
-    )
+    with transaction.atomic():
+        payments.record_invoice_payment(
+            invoice,
+            payment,
+            payments.PAYMENT_LINK_NOTE,
+            channel=RazorpayCapturedPayment.Channel.PAYMENT_LINK,
+            # a poll that could not list the payments credits under the link id
+            aliases=(payment_link.get("id"),),
+        )
     return Response(status=status.HTTP_200_OK)
 
 
@@ -94,15 +106,12 @@ def dispatch_qr_code_event(data: dict) -> Response:
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    with RazorpayQRCodeLock(qr_code.get("id") or "unknown"), transaction.atomic():
-        if payments.already_reconciled(invoice, [payment.get("id")]):
-            return Response(status=status.HTTP_200_OK)
-        payments.record_invoice_payment(invoice, payment, payments.QR_CODE_NOTE)
-        record = RazorpayQRCode.objects.filter(qr_id=qr_code.get("id")).first()
-        if record:
-            for field, value in payments.qr_record_fields(qr_code).items():
-                setattr(record, field, value)
-            record.save()
+    if not payment.get("id"):
+        return _payment_id_missing()
+
+    # CARE may have no row for the QR code; the invoice in its notes is enough
+    record = RazorpayQRCode.objects.filter(qr_id=qr_code.get("id")).first()
+    payments.credit_qr_payments(invoice, record, qr_code, [payment])
     return Response(status=status.HTTP_200_OK)
 
 

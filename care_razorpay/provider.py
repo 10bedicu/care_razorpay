@@ -14,9 +14,13 @@ from abdm.service.v3.payment_providers import (
     remember_transaction_reference,
 )
 from abdm.settings import plugin_settings as abdm_settings
+from django.db import transaction
 
 from care.utils.time_util import care_now
 from care_razorpay import payments
+from care_razorpay.locks import lock_row
+from care_razorpay.models import RazorpayCapturedPayment
+from care_razorpay.reconciliation import record_payment
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +31,8 @@ SCAN_PAY_LINK_EVENTS = {
     "payment_link.cancelled": "cancelled",
     "payment_link.expired": "expired",
 }
+
+ORDER_ALREADY_CLOSED = "scan-and-pay order was already closed by another payment"
 
 
 def _scan_pay_order(link_id: str):
@@ -39,25 +45,72 @@ def _scan_pay_order(link_id: str):
     )
 
 
+def _record_second_payment(order, reference: str, amount) -> None:
+    """Record a paid scan-and-pay link whose order another payment already closed.
+
+    ABDM records nothing once an order is paid. That is right when the order's
+    own payment is what closed it (a replayed event, or staff marked it paid by
+    hand), and wrong when a link, QR code or terminal payment recorded by this
+    plug closed it first: the patient then paid twice, and this is new money.
+    """
+    order.refresh_from_db(fields=["transaction_id"])
+    invoice = order.invoice
+    if not RazorpayCapturedPayment.objects.filter(
+        invoice=invoice, reference=order.transaction_id
+    ).exists():
+        return
+    # the link id is what a poll records under when it cannot list the payments
+    if payments.already_reconciled(invoice, [reference, order.payment_link_id]):
+        return
+    if amount is None:
+        logger.error(
+            "Razorpay payment %s on scan-and-pay order %s came without an amount "
+            "after the order was closed; not recorded",
+            reference,
+            order.order_number,
+        )
+        return
+    with transaction.atomic():
+        record_payment(
+            invoice,
+            reference=reference,
+            amount=amount,
+            channel=RazorpayCapturedPayment.Channel.PAYMENT_LINK,
+            note=payments.PAYMENT_LINK_NOTE,
+            review_reasons=(ORDER_ALREADY_CLOSED,),
+            aliases=(order.payment_link_id,),
+        )
+
+
 def apply_scan_pay_status(order, status: str, *, reference: str, amount=None) -> None:
     """Apply a Razorpay link status to a scan-and-pay order.
 
-    Paid records a reconciliation, and that signal notifies the PHR. Cancelled
-    and expired close the order, which notifies too. Any other status leaves
-    the order payable.
+    Paid records a reconciliation, and that signal notifies the PHR; a payment
+    on an order that another payment already closed is recorded for review.
+    Cancelled and expired close the order, which notifies too. Any other status
+    leaves the order payable.
+
+    Raises ObjectLocked while another writer is on the order. The webhook is
+    then stored and replayed; ABDM's poll and its status check come back later.
     """
     status = (status or "").lower()
-    if status == "paid":
-        create_payment_reconciliation(order, reference, amount=amount)
-    elif status == "cancelled":
-        close_payment_order(order, PaymentOrderStatus.CANCELED, reference=reference)
-    elif status == "expired":
-        close_payment_order(order, PaymentOrderStatus.EXPIRED, reference=reference)
-    else:
-        remember_transaction_reference(order, reference)
-        logger.info(
-            "Razorpay order %s not paid, status %s", order.order_number, status
-        )
+    with transaction.atomic():
+        # ABDM re-reads the order without locking it, under a cache lock that is
+        # gone before an atomic request commits. Holding the row until then is
+        # what makes the next writer see what this one did to the order.
+        lock_row(PaymentOrder.objects, order.pk)
+        if status == "paid":
+            if not create_payment_reconciliation(order, reference, amount=amount):
+                _record_second_payment(order, reference, amount)
+        elif status == "cancelled":
+            close_payment_order(order, PaymentOrderStatus.CANCELED, reference=reference)
+        elif status == "expired":
+            close_payment_order(order, PaymentOrderStatus.EXPIRED, reference=reference)
+        else:
+            remember_transaction_reference(order, reference)
+            logger.info(
+                "Razorpay order %s not paid, status %s", order.order_number, status
+            )
 
 
 def reconcile_abdm_event(payment_link: dict, payment: dict | None, event: str) -> bool:

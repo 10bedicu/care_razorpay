@@ -2,13 +2,13 @@
 
 """The setup script."""
 
+from pathlib import Path
+
 from setuptools import find_packages, setup
 
-with open("README.md") as readme_file:
-    readme = readme_file.read()
+readme = Path("README.md").read_text()
 
-with open("HISTORY.rst") as history_file:
-    history = history_file.read()
+history = Path("HISTORY.rst").read_text()
 
 requirements = [
     "requests",

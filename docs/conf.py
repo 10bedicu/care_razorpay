@@ -17,10 +17,10 @@
 # relative to the documentation root, use os.path.abspath to make it
 # absolute, like shown here.
 #
-import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(".."))
+sys.path.insert(0, str(Path("..").resolve()))
 
 import care_razorpay
 
@@ -48,7 +48,7 @@ master_doc = "index"
 
 # General information about the project.
 project = "Care Razorpay"
-copyright = "2024, Vignesh Hari"
+copyright = "2024, Vignesh Hari"  # noqa: A001
 author = "Vignesh Hari"
 
 # The version info for the project you're documenting, acts as replacement

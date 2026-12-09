@@ -2,7 +2,6 @@
 
 """Tests for `care_razorpay` package."""
 
-
 import unittest
 
 
